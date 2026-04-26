@@ -1,0 +1,26 @@
+{
+  "name": "dragonwave-backend",
+  "version": "1.0.0",
+  "description": "Backend for DragonWave 2026 Race Management System (Standalone Version)",
+  "main": "server.js",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.98.0",
+    "body-parser": "^2.2.2",
+    "cors": "^2.8.6",
+    "docx": "^9.6.1",
+    "dotenv": "^17.3.1",
+    "express": "^5.2.1",
+    "socket.io": "^4.8.3",
+    "sqlite3": "^5.1.7"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "jest"
+  },
+  "devDependencies": {
+    "html-to-docx": "^1.8.0",
+    "jest": "^30.3.0",
+    "pdf-parse": "^2.4.5"
+  }
+}

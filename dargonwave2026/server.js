@@ -1,0 +1,712 @@
+const express = require('express');
+const cors = require('cors');
+const bodyParser = require('body-parser');
+const path = require('path');
+const supabase = require('./database');
+const fs = require('fs');
+
+// --- 0. ELŐZMÉNYEK KEZELÉSE (HISTORY MANAGEMENT) ---
+const HISTORY_FILE = path.join(__dirname, 'history', 'bib_history.json');
+
+async function ensureHistoryDir() {
+    const dir = path.dirname(HISTORY_FILE);
+    try { await fs.promises.mkdir(dir, { recursive: true }); }
+    catch (e) {}
+    try { await fs.promises.access(HISTORY_FILE); }
+    catch (e) { await fs.promises.writeFile(HISTORY_FILE, JSON.stringify([])); }
+}
+
+async function getBibHistory() {
+    await ensureHistoryDir();
+    try { 
+        const data = await fs.promises.readFile(HISTORY_FILE, 'utf8');
+        return JSON.parse(data); 
+    }
+    catch (e) { return []; }
+}
+
+async function addBibHistoryEntry(entry) {
+    const history = await getBibHistory();
+    history.unshift({ id: Date.now(), timestamp: new Date().toISOString(), ...entry });
+    await ensureHistoryDir();
+    await fs.promises.writeFile(HISTORY_FILE, JSON.stringify(history.slice(0, 100), null, 2));
+}
+
+// --- 1. STRUKTURÁLIS RÉTEGEK: MIDDLEWARE-EK IMPORTÁLÁSA ---
+const { rateLimiter } = require('./backend/middleware/rate-limiter');
+const { ADMIN_PASSWORD, authenticateAdmin } = require('./backend/middleware/auth');
+
+// --- 2. STRUKTURÁLIS RÉTEGEK: SZOLGÁLTATÁSOK (BUSINESS LOGIC) IMPORTÁLÁSA ---
+const { getNextBib } = require('./backend/services/bib-service');
+const { getGroupQuery, checkAndStopEmptyBatchTimers } = require('./backend/services/batch-service');
+
+// --- 3. STRUKTURÁLIS RÉTEGEK: SEGÉDFUNKCIÓK (UTILITIES) IMPORTÁLÁSA ---
+const { validateRacerData, normalizeCategoryToSlug } = require('./backend/utils/validation');
+
+const http = require('http');
+const { Server } = require('socket.io');
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
+
+io.on('connection', (socket) => {
+    console.log('Új kliens csatlakozott az élő szinkronizációhoz!');
+});
+
+const emitUpdate = (action, payload = {}) => { io.emit(action, payload); };
+const emitRefresh = () => { io.emit('dataUpdated', { action: 'refresh' }); };
+
+// --- 4. ALAPVETŐ SZERVER KONFIGURÁCIÓK ÉS MIDDLEWARE-EK ---
+const corsOptions = {
+    origin: '*',
+    methods: ['GET', 'POST', 'DELETE', 'PUT'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+};
+app.use(cors(corsOptions));
+app.use(bodyParser.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname)));
+app.use(rateLimiter);
+
+// --- 4.5 VALÓS IDEJŰ SZINKRONIZÁCIÓ (REALTIME MIDDLEWARE) ---
+app.use((req, res, next) => {
+    const originalJson = res.json;
+    res.json = function(body) {
+        if (['POST', 'PUT', 'DELETE'].includes(req.method) && res.statusCode >= 200 && res.statusCode < 300 && !req.path.includes('/api/login')) {
+            emitRefresh();
+            if (req.path.includes('/api/start-')) {
+                let msg = 'Egy kategória vagy táv rajtja elindult.';
+                if(req.body && req.body.categoryName) msg = req.body.categoryName + ' elindult!';
+                else if (req.body && req.body.distance) msg = req.body.distance + ' elindult!';
+                emitUpdate('notify_event', { title: '🚀 Futam elindult!', body: msg });
+            }
+        }
+        originalJson.apply(this, arguments);
+    };
+    next();
+});
+
+// --- 5. HITELESÍTÉS (AUTHENTICATION) ---
+app.post('/api/login', (req, res) => {
+    const { password } = req.body;
+    if (password === ADMIN_PASSWORD) {
+        res.json({ success: true, message: 'Sikeres belépés!' });
+    } else {
+        res.status(401).json({ error: 'Hibás admin jelszó!' });
+    }
+});
+
+// --- 6. RENDSZERÁLLAPOT ELLENŐRZÉS (HEALTH CHECK) ---
+app.get('/api/health', async (req, res) => {
+    try {
+        const { data, error } = await supabase.from('racers').select('id').limit(1);
+        if (error) throw error;
+        res.json({ status: 'ok', database: 'connected' });
+    } catch (err) {
+        res.status(500).json({ status: 'error', database: 'disconnected', error: err.message });
+    }
+});
+
+// --- 7. ADAT LEKÉRDEZÉSI VÉGPONT (DATA ACCESS) ---
+app.get('/api/data', async (req, res) => {
+    try {
+        const { data: racers, error: rError } = await supabase.from('racers').select('*, members(*)');
+        if (rError) throw rError;
+        const { data: categories, error: cError } = await supabase.from('categories').select('*');
+        if (cError) throw cError;
+
+        const { data: checkpoints, error: chkError } = await supabase.from('checkpoints').select('*');
+        if (chkError) console.warn("Checkpoints fetch (maybe table missing):", chkError.message);
+
+        const categoriesObj = {};
+        (categories || []).forEach(c => categoriesObj[c.key] = c.start_time);
+
+        res.json({ 
+            racers: racers || [], 
+            categories: categoriesObj, 
+            checkpoints: checkpoints || [],
+            serverNow: Date.now() 
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+class SimpleMutex {
+    constructor() { this.queue = []; this.locked = false; }
+    async acquire() {
+        if (!this.locked) { this.locked = true; return; }
+        return new Promise(resolve => this.queue.push(resolve));
+    }
+    release() {
+        if (this.queue.length > 0) { const resolve = this.queue.shift(); resolve(); }
+        else { this.locked = false; }
+    }
+}
+const registerMutex = new SimpleMutex();
+
+// --- 8. VERSENYZŐ REGISZTRÁCIÓ (REGISTRATION) ---
+app.post('/api/register', async (req, res) => {
+    const { members, category: rawCategory, distance, is_series, email, phone } = req.body;
+    const category = normalizeCategoryToSlug(rawCategory);
+    
+    const validationError = validateRacerData(req.body);
+    if (validationError) return res.status(400).json({ error: validationError });
+
+    await registerMutex.acquire();
+    try {
+        let isDuplicate = false;
+        
+        // --- DUPLIKÁCIÓ ELLENŐRZÉS (A 2026-os versenyszabályok alapján) ---
+        if (members && members.length > 0) {
+            for (const m of members) {
+                // 1. Ellenőrzés Ötpróba ID alapján
+                if (m.otproba_id && m.otproba_id.trim().length > 0) {
+                    const { data } = await supabase.from('members').select('id').eq('otproba_id', m.otproba_id.trim()).limit(1);
+                    if (data && data.length > 0) { isDuplicate = true; break; }
+                }
+                // 2. Ellenőrzés Név + Születési dátum alapján
+                if (!isDuplicate && m.name && m.birth_date) {
+                    const { data } = await supabase.from('members').select('id').ilike('name', m.name.trim()).eq('birth_date', m.birth_date.trim()).limit(1);
+                    if (data && data.length > 0) { isDuplicate = true; break; }
+                }
+            }
+        }
+        
+        const finalStatus = isDuplicate ? 'duplicate' : 'registered';
+
+        const bib = await getNextBib(distance, category);
+        if (bib === null) return res.status(400).json({ error: 'Nincs több szabad rajtszám!' });
+
+        const racerId = Date.now().toString();
+        const { error: rError } = await supabase.from('racers').insert({
+            id: racerId, bib, category, distance, 
+            is_series: is_series ? 1 : 0, 
+            checked_in: 0,
+            is_paid: 0,
+            email, phone, status: finalStatus
+        });
+        if (rError) throw rError;
+
+        if (members && members.length > 0) {
+            const membersToInsert = members.map(m => ({
+                racer_id: racerId, name: m.name, birth_date: m.birth_date, otproba_id: m.otproba_id
+            }));
+            const { error: mError } = await supabase.from('members').insert(membersToInsert);
+            if (mError) {
+                // ROLLBACK: Töröljük a már beszúrt versenyzőt, ha a tagok felvétele sikertelen
+                await supabase.from('racers').delete().eq('id', racerId);
+                throw mError;
+            }
+        }
+        res.json({ id: racerId, bib, category, distance, status: finalStatus, isDuplicate });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    } finally {
+        registerMutex.release();
+    }
+});
+
+let fetchLib;
+async function getFetch() {
+    if (!fetchLib) { fetchLib = global.fetch ? global.fetch : (await import('node-fetch')).default; }
+    return fetchLib;
+}
+
+// --- 8.5 BARION FIZETÉS (PAYMENT INTEGRATION) ---
+app.post('/api/barion/payment', async (req, res) => {
+    const { email, amount, guestString, orderId } = req.body;
+    const posKey = process.env.BARION_POS_KEY;
+    
+    // Fallback ha nincs kulcs: szimulált visszatérés (hogy az élesítés előtt is működjön a projekt bemutató)
+    if (!posKey || posKey === 'your_barion_poskey') {
+        return res.json({ 
+            PaymentId: "TEST-BARION-ID-12345", 
+            PaymentRequestId: "TEST-REQ-ID", 
+            Status: "Prepared", 
+            GatewayUrl: `management.html?payment=success&id=${orderId || 'test'}`,
+            simulated: true
+        });
+    }
+
+    const payload = {
+        POSKey: posKey,
+        PaymentType: "Immediate",
+        GuestCheckout: true,
+        FundingSources: ["All"],
+        PaymentRequestId: orderId || `DRGW-${Date.now()}`,
+        PayerHint: email || "ugyfel@pelda.hu",
+        Transactions: [
+            {
+                POSTransactionId: `TR-${Date.now()}`,
+                Payee: email || "ugyfel@pelda.hu",
+                Total: amount || 0,
+                Items: [
+                    {
+                        Name: "DragonWave Nevezési Díj",
+                        Description: guestString || "Nevezés",
+                        Quantity: 1,
+                        Unit: "db",
+                        UnitPrice: amount || 0,
+                        ItemTotal: amount || 0
+                    }
+                ]
+            }
+        ],
+        Locale: "hu-HU",
+        Currency: "HUF",
+        RedirectUrl: `${req.headers.origin}?payment=success`,
+        CallbackUrl: `${req.headers.origin}/api/barion/callback`
+    };
+
+    try {
+        const customFetch = await getFetch();
+        const response = await customFetch('https://api.barion.com/v2/Payment/Start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        
+        if (data.Errors && data.Errors.length > 0) {
+            return res.status(400).json({ error: data.Errors[0].Description });
+        }
+        res.json(data);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- 9. VERSENY VEZÉRLÉS: RAJT (RACE CONTROL: START) ---
+app.post('/api/start-category', authenticateAdmin, async (req, res) => {
+    const { categoryName, distance, groupId } = req.body;
+    const now = Date.now();
+    const startKey = groupId || `${categoryName}_${distance}`;
+
+    try {
+        await supabase.from('categories').insert({ key: startKey, start_time: now });
+        let query = supabase.from('racers').update({ status: 'running', start_time: now }).eq('status', 'registered');
+        query = groupId ? getGroupQuery(query, groupId) : query.eq('category', categoryName).eq('distance', distance);
+        const { data: updated } = await query.select();
+        res.json({ success: true, start_time: now, count: updated?.length || 0 });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/start-mass', authenticateAdmin, async (req, res) => {
+    const now = Date.now();
+    const startKey = 'MASS_START_ALL';
+    try {
+        await supabase.from('categories').insert({ key: startKey, start_time: now });
+        const { data } = await supabase.from('racers').update({ status: 'running', start_time: now }).eq('status', 'registered').select();
+        res.json({ success: true, start_time: now, count: data?.length || 0 });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/start-distance', authenticateAdmin, async (req, res) => {
+    const { distance } = req.body;
+    const now = Date.now();
+    const startKey = `DISTANCE_${distance}`;
+    try {
+        await supabase.from('categories').insert({ key: startKey, start_time: now });
+        const { data } = await supabase.from('racers').update({ status: 'running', start_time: now }).eq('status', 'registered').eq('distance', distance).select();
+        res.json({ success: true, start_time: now, count: data?.length || 0 });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/start-individual', authenticateAdmin, async (req, res) => {
+    const { bib } = req.body;
+    const now = Date.now();
+    try {
+        const { data: racer } = await supabase.from('racers').select('*').eq('bib', bib).maybeSingle();
+        if (!racer) return res.status(404).json({ error: 'Nincs ilyen rajtszám!' });
+        await supabase.from('racers').update({ status: 'running', start_time: now }).eq('id', racer.id);
+        res.json({ success: true, bib, start_time: now });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- 10. VERSENY VEZÉRLÉS: CÉL ÉS RESET (RACE CONTROL: STOP/RESET) ---
+app.post('/api/stop-category', authenticateAdmin, async (req, res) => {
+    const { categoryName, distance, groupId } = req.body;
+    const now = Date.now();
+    const startKey = groupId || `${categoryName}_${distance}`;
+    try {
+        let query = supabase.from('racers').select('*').eq('status', 'running');
+        query = groupId ? getGroupQuery(query, groupId) : query.eq('category', categoryName).eq('distance', distance);
+        const { data: runningRacers } = await query;
+        
+        if (runningRacers && runningRacers.length > 0) {
+            await Promise.all(runningRacers.map(r => 
+                supabase.from('racers').update({ 
+                    status: 'finished', 
+                    finish_time: now, 
+                    total_time: now - r.start_time 
+                }).eq('id', r.id)
+            ));
+        }
+        await supabase.from('categories').delete().eq('key', startKey);
+        res.json({ success: true, count: runningRacers?.length || 0 });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/reset-category', authenticateAdmin, async (req, res) => {
+    const { categoryName, distance, groupId } = req.body;
+    const startKey = groupId || `${categoryName}_${distance}`;
+    try {
+        await supabase.from('categories').delete().eq('key', startKey);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/stop-racer', authenticateAdmin, async (req, res) => {
+    const { bib } = req.body;
+    const now = Date.now();
+    try {
+        const { data: racer } = await supabase.from('racers').select('*').eq('bib', bib).single();
+        if (!racer) return res.status(404).json({ error: 'Nincs ilyen rajtszám!' });
+        
+        if (racer.status === 'finished') {
+            return res.status(400).json({ error: 'Már beérkezett! (Második nyomás kihagyva)' });
+        }
+
+        const total_time = now - racer.start_time;
+        await supabase.from('racers').update({ status: 'finished', finish_time: now, total_time }).eq('bib', bib);
+        const { data: members } = await supabase.from('members').select('name').eq('racer_id', racer.id);
+        const names = (members || []).map(m => m.name).join(', ');
+        await checkAndStopEmptyBatchTimers();
+        res.json({ success: true, racer: { name: names, total_time } });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/stop-bulk-racers', authenticateAdmin, async (req, res) => {
+    const { bibs } = req.body;
+    const baseNow = Date.now();
+    
+    if (!bibs || !Array.isArray(bibs) || bibs.length === 0) {
+        return res.status(400).json({ error: 'Üres rajtszám lista!' });
+    }
+
+    try {
+        const { data: racers } = await supabase.from('racers').select('id, bib, start_time, status').in('bib', bibs);
+        const results = { successful: [], failed: [] };
+        
+        if (!racers || racers.length === 0) {
+            return res.status(404).json({ error: 'Nincs találat a megadott rajtszámokra!' });
+        }
+
+        // Rendezzük és járjuk be a kliens által küldött EXACT sorrendben (bibs tömb)
+        const promises = bibs.map(async (bibStr, index) => {
+            const bibNum = parseInt(bibStr);
+            const r = racers.find(dbRacer => dbRacer.bib === bibNum);
+            
+            if (!r) {
+                // Ha valamit elgépeltek és nincs rajtszám (Bár az error array-be is mehet)
+                return;
+            }
+            if (r.status === 'finished') {
+                results.failed.push(`#${r.bib}: Már beérkezett`);
+                return;
+            }
+            if (r.status !== 'running') {
+                results.failed.push(`#${r.bib}: Nincs futamban`);
+                return;
+            }
+            
+            // TRÜKK: Minden egymást követő beütött rajtszámnak +500 milliszekundumot (0.5 mp) adunk
+            // Így megmarad a bíró által begépelt sorrend, nem lesz holtverseny!
+            const racerFinishTime = baseNow + (index * 500);
+            const total_time = racerFinishTime - r.start_time;
+            
+            const { error } = await supabase.from('racers')
+                .update({ status: 'finished', finish_time: racerFinishTime, total_time })
+                .eq('id', r.id);
+                
+            if (error) results.failed.push(`#${r.bib}: DB hiba`);
+            else results.successful.push(`#${r.bib}`);
+        });
+
+        await Promise.all(promises);
+        await checkAndStopEmptyBatchTimers();
+
+        
+        res.json({ success: true, results });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- 10.5 ELLENŐRZŐPONT REGISZTRÁCIÓ (CHECKPOINT) ---
+app.post('/api/checkpoint', authenticateAdmin, async (req, res) => {
+    const { bib, checkpoint_name } = req.body;
+    const now = Date.now();
+    try {
+        const { data: racer } = await supabase.from('racers').select('id, status').eq('bib', bib).maybeSingle();
+        if (!racer) return res.status(404).json({ error: 'Nincs ilyen rajtszám!' });
+        
+        const { error } = await supabase.from('checkpoints').insert({
+            racer_bib: bib,
+            checkpoint_name: checkpoint_name,
+            timestamp: now
+        });
+        
+        if (error) throw error;
+
+        res.json({ success: true, bib, checkpoint_name, timestamp: now });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- 11. VERSENYZŐ KEZELÉS: CRUD (MANAGEMENT) ---
+app.delete('/api/racer/:idOrBib', authenticateAdmin, async (req, res) => {
+    const param = req.params.idOrBib;
+    try {
+        const { data: idData } = await supabase.from('racers').delete().eq('id', String(param)).select();
+        if (idData?.length > 0) {
+            await checkAndStopEmptyBatchTimers();
+            return res.json({ success: true });
+        }
+        if (/^\d+$/.test(param)) {
+            const { data: bibData } = await supabase.from('racers').delete().eq('bib', parseInt(param)).select();
+            if (bibData?.length > 0) {
+                await checkAndStopEmptyBatchTimers();
+                return res.json({ success: true });
+            }
+        }
+        res.status(404).json({ error: 'Nem található!' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.put('/api/racer/:id', authenticateAdmin, async (req, res) => {
+    const id = req.params.id;
+    const { bib, category, distance, is_series, status, email, phone, members, checked_in, is_paid } = req.body;
+    try {
+        if (bib) {
+            const { data: existing } = await supabase.from('racers').select('id').eq('bib', bib).neq('id', id).maybeSingle();
+            if (existing) return res.status(400).json({ error: `A #${bib} rajtszám már foglalt egy másik versenyzőnél!` });
+        }
+        await supabase.from('racers').update({ 
+            bib, category, distance, status, email, phone,
+            is_series: is_series ? 1 : 0, 
+            checked_in: checked_in ? 1 : 0,
+            is_paid: is_paid ? 1 : 0
+        }).eq('id', id);
+        if (members) {
+            await supabase.from('members').delete().eq('racer_id', id);
+            await supabase.from('members').insert(members.map(m => ({ racer_id: id, ...m })));
+        }
+        await checkAndStopEmptyBatchTimers();
+        
+        // Előzmény rögzítése ha rajtszám módosítás történt
+        if (req.body.oldBib && bib && req.body.oldBib != bib) {
+            await addBibHistoryEntry({
+                racerName: req.body.racerName || 'Ismeretlen',
+                oldBib: req.body.oldBib,
+                newBib: bib
+            });
+        }
+
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- 11.5 RAJTSZÁM ELŐZMÉNYEK (BIB HISTORY API) ---
+app.get('/api/bib-history', authenticateAdmin, async (req, res) => {
+    res.json(await getBibHistory());
+});
+
+app.delete('/api/bib-history', authenticateAdmin, async (req, res) => {
+    await ensureHistoryDir();
+    await fs.promises.writeFile(HISTORY_FILE, JSON.stringify([]));
+    res.json({ success: true });
+});
+
+// --- 12. ADATKARBANTARTÁS (MAINTENANCE) ---
+app.post('/api/reset', authenticateAdmin, async (req, res) => {
+    try {
+        await supabase.from('members').delete().not('racer_id', 'is', null);
+        await supabase.from('racers').delete().not('id', 'is', null);
+        await supabase.from('categories').delete().not('key', 'is', null);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/reset-times', authenticateAdmin, async (req, res) => {
+    try {
+        await supabase.from('racers').update({ status: 'registered', total_time: null, start_time: null, finish_time: null }).not('id', 'is', null);
+        await supabase.from('categories').delete().not('key', 'is', null);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// --- 13. CSV IMPORTÁLÁS (DATA IMPORT) ---
+app.post('/api/upload-csv', authenticateAdmin, bodyParser.json({ limit: '10mb' }), async (req, res) => {
+    const { csvData } = req.body;
+    const lines = csvData.trim().split('\n');
+    let added = 0;
+    try {
+        // Párhuzamos feldolgozás indítása minden sorra (kivéve a fejlécet)
+        const importPromises = lines.slice(1).map(async (line) => {
+            const fields = line.split(';').map(s => s.trim());
+            if (fields.length >= 8) {
+                const category = normalizeCategoryToSlug(fields[7]);
+                const dist = (fields[12] || '11km').replace(/\s+/g, '').toLowerCase();
+                let bib = parseInt(fields[0]);
+                if (isNaN(bib)) bib = await getNextBib(dist, category);
+                
+                if (bib) {
+                    const { data: existing } = await supabase.from('racers')
+                        .select('id')
+                        .eq('bib', bib)
+                        .eq('distance', dist)
+                        .maybeSingle();
+
+                    if (existing) return 0;
+                    
+                    let isDuplicate = false;
+                    const membersToInsert = [];
+                    
+                    for(let j=0; j<4; j++) {
+                        if(fields[j+1]) {
+                            const mName = fields[j+1].trim();
+                            const mBirth = fields[j+8] ? fields[j+8].trim() : '';
+                            const mOtp = fields[j+13] ? fields[j+13].trim() : '';
+                            
+                            membersToInsert.push({ racer_id: "", name: mName, birth_date: mBirth, otproba_id: mOtp });
+                            
+                            if (mOtp.length > 0) {
+                                const { data } = await supabase.from('members').select('id').eq('otproba_id', mOtp).limit(1);
+                                if (data && data.length > 0) isDuplicate = true;
+                            }
+                            if (!isDuplicate && mName && mBirth) {
+                                const { data } = await supabase.from('members').select('id').ilike('name', mName).eq('birth_date', mBirth).limit(1);
+                                if (data && data.length > 0) isDuplicate = true;
+                            }
+                        }
+                    }
+
+                    const finalStatus = isDuplicate ? 'duplicate' : 'registered';
+                    const racerId = Date.now().toString() + "_" + Math.floor(Math.random() * 1000);
+                    
+                    membersToInsert.forEach(m => m.racer_id = racerId);
+
+                    const { error: rError } = await supabase.from('racers').insert({ 
+                        id: racerId, bib, category, distance: dist, 
+                        email: fields[5] || 'csv@imported.hu', 
+                        phone: fields[6] || '0000', 
+                        status: finalStatus 
+                    });
+                    
+                    if (!rError) {
+                        if (membersToInsert.length === 0) return 1;
+                        
+                        const { error: mError } = await supabase.from('members').insert(membersToInsert);
+                        if (mError) {
+                            await supabase.from('racers').delete().eq('id', racerId);
+                            return 0;
+                        }
+                        return 1; // Sikerült hozzáadni
+                    }
+                }
+            }
+            return 0;
+        });
+
+        const results = await Promise.all(importPromises);
+        const added = results.reduce((acc, curr) => acc + curr, 0);
+        
+        res.json({ success: true, importedCount: added });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/create-dragon-team', authenticateAdmin, async (req, res) => {
+    const { memberIds, bib } = req.body;
+    if (!memberIds || !Array.isArray(memberIds) || memberIds.length === 0) {
+        return res.status(400).json({ error: 'Nincs kijelölt tag!' });
+    }
+    if (!bib) return res.status(400).json({ error: 'Nincs megadva rajtszám!' });
+
+    try {
+        // 1. Megszerezzük a kiválasztott tagok jelenlegi racer_id-it (későbbi takarításhoz)
+        const { data: oldMembers, error: oldError } = await supabase.from('members').select('racer_id').in('id', memberIds);
+        if (oldError) throw oldError;
+        
+        const oldRacerIds = [...new Set((oldMembers || []).map(m => m.racer_id))].filter(id => id);
+
+        // 2. Megnézzük, létezik-e már a cél rajtszám
+        const { data: existingRacer } = await supabase.from('racers').select('id, category').eq('bib', parseInt(bib)).maybeSingle();
+        
+        let targetRacerId = existingRacer ? existingRacer.id : null;
+
+        if (existingRacer) {
+            console.log(`[CreateDragonTeam] Using existing racer: ${existingRacer.id} (Bib: ${bib})`);
+            // Ha létezik, de nem sárkányhajó, akkor hiba
+            if (!(existingRacer.category || '').includes('sarkany')) {
+                return res.status(400).json({ error: `A #${bib} rajtszám már foglalt egy másik kategóriában!` });
+            }
+        } else {
+            console.log(`[CreateDragonTeam] Creating new racer for Bib: ${bib}`);
+            // Ha nem létezik, létrehozzuk
+            targetRacerId = "DRAGON_" + Date.now();
+            const { error: rError } = await supabase.from('racers').insert({
+                id: targetRacerId, 
+                bib: parseInt(bib), 
+                category: 'sarkanyhajo_otproba', 
+                distance: '11km', 
+                status: 'registered'
+            });
+            if (rError) throw rError;
+        }
+
+        // 3. Tagok behelyezése a cél egységbe
+        const { error: mError } = await supabase.from('members')
+            .update({ racer_id: targetRacerId })
+            .in('id', memberIds);
+        
+        if (mError) throw mError;
+
+        // 4. Takarítás: töröljük azokat a régi rekordokat, amik kiürültek
+        for (const oldId of oldRacerIds) {
+            if (oldId === targetRacerId) continue;
+            const { data: remMembers } = await supabase.from('members').select('id').eq('racer_id', oldId).limit(1);
+            if (!remMembers || remMembers.length === 0) {
+                // Ha nincs benne több tag, töröljük a racer rekordot is (kivéve ha épp oda mozgattunk)
+                await supabase.from('racers').delete().eq('id', oldId);
+            }
+        }
+
+        res.json({ success: true, racerId: targetRacerId });
+    } catch (err) {
+        console.error("[CreateDragonTeam Error]", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+server.listen(PORT, () => {
+    console.log(`DragonWave Server running at http://localhost:${PORT}`);
+});
